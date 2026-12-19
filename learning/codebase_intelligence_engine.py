@@ -62,6 +62,7 @@ class CodebaseIntelligenceConfig:
     external_auto_index: bool = False
     max_files: int = 5000
     max_file_bytes: int = 1_500_000
+    native_symbols_enabled: bool = False
 
     @classmethod
     def from_env(
@@ -83,6 +84,7 @@ class CodebaseIntelligenceConfig:
             mcp_server_name=(env.get("JARVIS_CODEBASE_MCP_SERVER") or "codebase-memory").strip(),
             mcp_project_name=(env.get("JARVIS_CODEBASE_MCP_PROJECT") or root.name).strip(),
             external_auto_index=_env_bool(env.get("JARVIS_CODEBASE_MCP_AUTO_INDEX"), False),
+            native_symbols_enabled=_env_bool(env.get("JARVIS_CODEBASE_NATIVE_SYMBOLS_ENABLED"), False),
             max_files=max(10, int(env.get("JARVIS_CODEBASE_MAX_FILES", "5000"))),
             max_file_bytes=max(4096, int(env.get("JARVIS_CODEBASE_MAX_FILE_BYTES", "1500000"))),
         )
@@ -249,6 +251,15 @@ class LocalPythonCodeGraph:
             for symbol in visitor.symbols:
                 definitions.setdefault(symbol["name"], []).append(symbol)
 
+        native_status = {"habilitado": self.config.native_symbols_enabled, "arquivos": 0}
+        if self.config.native_symbols_enabled:
+            native_files = self._parse_native_files(
+                limit=max(0, self.config.max_files - len(parsed_files) - len(errors)), errors=errors,
+            )
+            native_status["arquivos"] = len(native_files)
+            # Native definitions never participate in Python call resolution.
+            parsed_files.extend(native_files)
+
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute("DELETE FROM code_routes")
@@ -347,13 +358,59 @@ class LocalPythonCodeGraph:
         stats = self.architecture()
         return {
             "status": "sucesso",
-            "backend": "python_ast_local",
+            "backend": "local_sintatico" if native_status["arquivos"] else "python_ast_local",
             "project_root": str(root),
             "indexed_at": now,
             "arquivos_indexados": len(parsed_files),
+            "simbolos_nativos": native_status,
             "erros_parse": errors,
             "estatisticas": stats.get("estatisticas", {}),
         }
+
+    def _parse_native_files(self, *, limit: int, errors: list) -> list:
+        from learning.native_code_symbols import EXTENSIONS, function_definitions
+
+        root = self.config.project_root
+        parsed = []
+        if not limit:
+            return parsed
+        for directory, subdirs, files in os.walk(root, followlinks=False):
+            subdirs[:] = sorted(name for name in subdirs if name not in _DEFAULT_IGNORES)
+            for filename in sorted(files):
+                path = Path(directory) / filename
+                language = EXTENSIONS.get(path.suffix.lower())
+                rel = _safe_rel(path, root) if language else None
+                if rel is None or path.is_symlink():
+                    continue
+                try:
+                    if not path.is_file() or path.stat().st_size > self.config.max_file_bytes:
+                        continue
+                    raw = path.read_bytes()
+                    if len(raw) > self.config.max_file_bytes:
+                        continue
+                    raw.decode("utf-8")
+                    symbols = []
+                    definitions, partial = function_definitions(raw, language)
+                    if partial:
+                        errors.append({"path": rel, "erro": "Tree-sitter: analise parcial; nos com erro omitidos."})
+                    for definition in definitions:
+                        qualified = f"{rel}::{definition['qualification']}"
+                        symbols.append({
+                            "symbol_id": self._symbol_id(rel, qualified, definition["offset"]),
+                            "path": rel, "name": definition["name"], "qualified_name": qualified,
+                            "kind": f"function_{language}", "lineno": definition["lineno"],
+                            "end_lineno": definition["end_lineno"], "parent_qualified": None,
+                            "decorators": [],
+                        })
+                    parsed.append({"path": rel, "sha256": sha256(raw).hexdigest(),
+                                   "size_bytes": len(raw), "symbols": symbols,
+                                   "calls": [], "imports": [], "routes": []})
+                except (ImportError, OSError, UnicodeError, ValueError) as exc:
+                    errors.append({"path": rel, "erro": f"{exc.__class__.__name__}: {exc}"})
+                limit -= 1
+                if not limit:
+                    return parsed
+        return parsed
 
     def architecture(self) -> Dict[str, Any]:
         with self._connect() as conn:
@@ -393,8 +450,8 @@ class LocalPythonCodeGraph:
             },
             "hotspots": [dict(row) for row in hotspots],
             "limites": (
-                "Fallback sintatico Python. Chamadas dinamicas, dispatch indireto, aliases "
-                "complexos e outras linguagens exigem backend estrutural externo."
+                "AST Python; Rust e C++ opcionais apenas para localizar definicoes. Chamadas "
+                "dinamicas, despacho indireto e grafo nativo nao sao resolvidos neste backend."
             ),
         }
 
@@ -421,7 +478,8 @@ class LocalPythonCodeGraph:
             ).fetchall()
         return {
             "status": "sucesso",
-            "backend": "python_ast_local",
+            "backend": ("local_sintatico" if any(row["kind"] in {"function_rust", "function_cpp"} for row in rows)
+                        else "python_ast_local"),
             "resultados": [dict(row) for row in rows],
             "quantidade": len(rows),
         }
@@ -437,6 +495,8 @@ class LocalPythonCodeGraph:
                 "candidatos": exact or matches.get("resultados", []),
             }
         origin = exact[0]
+        if origin["kind"] in {"function_rust", "function_cpp"}:
+            return {"status": "indisponivel", "motivo": "Somente definicoes nativas estao indexadas; chamadas nao resolvidas."}
         allowed = {"inbound", "outbound", "both"}
         direction = direction if direction in allowed else "both"
         max_depth = max(1, min(5, int(depth)))

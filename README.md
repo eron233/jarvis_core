@@ -122,3 +122,19 @@ concede acesso de escrita nem inicia agentes de desenvolvimento em produção.
 python -m unittest discover -s tests -p 'test_parallel_read_only*.py' -v
 python -m unittest discover -s tests -p 'test_read_only_path_conflict.py' -v
 ```
+
+### Definições locais em Rust e C++ (opt-in)
+
+```bash
+python -m pip install -r requirements-codegraph-native.txt
+python -m unittest discover -s tests -p 'test_native_codegraph.py' -v
+```
+
+Ative `JARVIS_CODEBASE_NATIVE_SYMBOLS_ENABLED=1` para incluir definições Rust e
+C++ na indexação local, sem substituir a AST de Python. Alternativamente, use
+`CodebaseIntelligenceConfig(native_symbols_enabled=True)` em um teste isolado.
+
+O índice informa nome, arquivo e linhas de definições reconhecidas. Arquivos
+parciais são sinalizados e nós malformados não viram símbolos. Não é análise
+semântica de C++/Rust: não expande macros nem resolve chamadas, tipos,
+dependências ou impacto nativos. Nenhum código é executado pelo indexador.
