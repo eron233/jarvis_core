@@ -16,11 +16,12 @@ Integracoes principais:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import logging
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from threading import RLock
 from typing import Any, Dict
 
@@ -585,6 +586,9 @@ class InternalAgentRuntime:
         return self.autonomy_controller.evaluate(task)
 
     def dispatch_task(self, task: Dict[str, Any]) -> Dict[str, Any]:
+        return self._dispatch_task(task)
+
+    def _dispatch_task(self, task: Dict[str, Any], *, prepared_worker=None) -> Dict[str, Any]:
         """Executa uma tarefa por meio do gate de autonomia do runtime."""
 
         with self._state_lock:
@@ -656,7 +660,8 @@ class InternalAgentRuntime:
             # terminal e nada chegaria a auditoria. A falha e contida aqui, no
             # limite do worker, e registrada pelo watchdog que ja existe.
             try:
-                worker_response = worker.handle(worker_task)
+                worker_response = (worker.handle(worker_task) if prepared_worker is None
+                                   else prepared_worker())
             except Exception as worker_error:  # noqa: BLE001 - a falha e registrada e devolvida
                 self._apply_state(task, "failed")
                 self.record_runtime_error(
@@ -754,6 +759,8 @@ class InternalAgentRuntime:
                     "worker_summary": worker_response.get("summary"),
                     "worker_result_type": worker_response.get("result_type"),
                     "worker_evidence_count": len(worker_response.get("evidence", [])),
+                    **({"parallel_read_only_created_at": task.get("created_at")}
+                       if prepared_worker is not None else {}),
                 },
             )
             self._record_procedural_outcome(task, worker_id, result)
@@ -838,6 +845,126 @@ class InternalAgentRuntime:
             self.last_cycle_at = self._utc_now()
             self.last_cycle_result = deepcopy(cycle_result)
             return cycle_result
+
+    @staticmethod
+    def _parallel_resource_scope(task: Dict[str, Any], workspace_root: Path | None) -> set[Path]:
+        raw = task.get("resource_paths", [])
+        if not isinstance(raw, list) or len(raw) > 64:
+            raise ValueError("invalid_resource_scope")
+        if not raw:
+            return set()
+        if workspace_root is None:
+            raise ValueError("invalid_resource_scope")
+        root = Path(workspace_root).resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError("invalid_resource_scope")
+        claims = set()
+        for value in raw:
+            if not isinstance(value, str) or not value.strip() or chr(92) in value:
+                raise ValueError("invalid_resource_scope")
+            relative = Path(value)
+            if relative.is_absolute() or PureWindowsPath(value).drive or ".." in relative.parts:
+                raise ValueError("invalid_resource_scope")
+            path = (root / relative).resolve()
+            if path == root or not path.is_relative_to(root):
+                raise ValueError("invalid_resource_scope")
+            claims.add(path)
+        return claims
+
+    def run_parallel_read_only_cycle(self, *, workspace_root: Path | None = None) -> Dict[str, Any]:
+        """Despacha no máximo um diagnóstico e uma análise puros na mesma fila."""
+        from workers.worker_runtime import RuntimeWorker
+        from workers.worker_study import StudyWorker
+
+        allowed = {"runtime": RuntimeWorker, "study": StudyWorker}
+        with self._state_lock:
+            self.bootstrap()
+            planner = self.planner
+            ranked = planner._rank_tasks(planner._load_tasks())
+            valid, rejected = planner._validate_tasks(ranked)
+            selected = []
+            remaining = []
+            recovered = []
+            used = set()
+            reserved_resources: set[Path] = set()
+            deferred_resources = {}
+            receipts = {
+                (m.get("task_id"), m.get("parallel_read_only_created_at"), m.get("worker"))
+                for entry in self.memory["semantic"].entries
+                if entry.get("source") == "runtime.dispatch_task"
+                for m in [entry.get("metadata", {})]
+                if m.get("dispatch_status") == "executed" and m.get("parallel_read_only_created_at")
+            }
+            for candidate in valid:
+                task = candidate["task"]
+                key = self._normalize_worker_id(task.get("worker") or task.get("worker_id") or "runtime")
+                worker = self.workers.get(key)
+                if (key not in allowed or key in used or type(worker) is not allowed[key]
+                        or not self.can_execute(task)):
+                    remaining.append(task)
+                    continue
+                receipt = (task.get("task_id"), task.get("created_at"), key)
+                if receipt in receipts:
+                    recovered.append(task["task_id"])
+                    continue
+                try:
+                    claims = self._parallel_resource_scope(task, workspace_root)
+                except (ValueError, OSError, RuntimeError):
+                    remaining.append(task)
+                    deferred_resources[task["task_id"]] = "invalid_resource_scope"
+                    continue
+                if any(a.is_relative_to(b) or b.is_relative_to(a)
+                       for a in claims for b in reserved_resources):
+                    remaining.append(task)
+                    deferred_resources[task["task_id"]] = "resource_conflict"
+                    continue
+                reserved_resources.update(claims)
+                used.add(key)
+                self._apply_state(task, "executing")
+                snapshot = deepcopy(task)
+                snapshot["runtime_context"] = self.describe_state()
+                snapshot["goal_summary"] = self.goal_manager.goal_report().get("resumo", {})
+                selected.append((task, worker, snapshot))
+                self.audit_logger.record("schedule", {
+                    "task_id": task.get("task_id"), "decision": "selected",
+                    "mode": "parallel_read_only",
+                })
+
+            results = []
+            if selected:
+                with ThreadPoolExecutor(max_workers=len(allowed)) as executor:
+                    futures = [executor.submit(worker.handle, snapshot)
+                               for _, worker, snapshot in selected]
+                    for (task, _, _), future in zip(selected, futures):
+                        result = self._dispatch_task(task, prepared_worker=future.result)
+                        results.append(result)
+                        self.audit_logger.record("execute", {
+                            "task_id": task.get("task_id"), "status": result["status"],
+                            "mode": "parallel_read_only",
+                        })
+
+            # Preserve the original persisted queue until the batch outcome is known.
+            # Only results executed by pure read workers are safe to repeat if interrupted.
+            retry_ids = {r["task"]["task_id"] for r in results
+                         if r["status"] in {"blocked", "failed"}}
+            pending_ids = retry_ids | {task["task_id"] for task in remaining}
+            if ranked:
+                self.task_queue.replace([item["task"] for item in ranked
+                                         if item["task"]["task_id"] in pending_ids])
+            self.audit_logger.record("review", {
+                "mode": "parallel_read_only",
+                "executed_count": sum(r["status"] == "executed" for r in results),
+                "rejected_count": len(rejected),
+                "pending_count": len(pending_ids),
+                "recovered_task_ids": recovered,
+                "deferred_resources": deferred_resources,
+            })
+            batch = {"results": results, "rejected_tasks": rejected,
+                     "pending_count": len(pending_ids), "recovered_task_ids": recovered,
+                     "deferred_resources": deferred_resources}
+            self.total_cycles_executed += 1
+            self.last_cycle_at = self._utc_now()
+            return batch
 
     def handle_command(
         self,

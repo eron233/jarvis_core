@@ -104,3 +104,21 @@ Os relatórios históricos gerados durante ciclos antigos não fazem parte da do
 Ainda é necessário comprovar: funcionamento com um **modelo local real**, pareamento físico consentido, sincronização entre **dois computadores independentes**, recuperação do núcleo cognitivo após falha de um deles, interface e voz no Windows, segurança do pacote comercial e adaptadores específicos para equipamentos externos.
 
 **Fluxo de trabalho:** desenvolver em branch isolada → testar → revisar → integrar em `dev`. `validado`, `staging` e **produção** só devem receber mudanças após homologação explícita. Não confundir metas de arquitetura com funcionalidades já entregues.
+
+## Prova optativa do planejador paralelo
+
+O ciclo padrão continua sequencial. `InternalAgentRuntime.run_parallel_read_only_cycle()`
+usa a mesma fila para um agente de diagnóstico e um de estudo por rodada. Ele
+persiste os resultados de leitura e recupera os resultados confirmados se o
+processo parar antes de atualizar a fila. Tarefas bloqueadas ficam pendentes.
+
+Para reservar recursos declarados, passe `workspace_root=Path(...)` e use
+`resource_paths` com caminhos relativos separados por `/`. Caminhos iguais ou
+sobrepostos são escalonados em rodadas diferentes; um escopo inválido não
+despacha a tarefa. A reserva vale dentro de um coordenador. Este modo não
+concede acesso de escrita nem inicia agentes de desenvolvimento em produção.
+
+```bash
+python -m unittest discover -s tests -p 'test_parallel_read_only*.py' -v
+python -m unittest discover -s tests -p 'test_read_only_path_conflict.py' -v
+```
