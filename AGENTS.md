@@ -1,0 +1,10 @@
+# Diretrizes de desenvolvimento
+
+## Diretriz de evolução tecnológica Rust-first — 21/12/2026
+
+Decisão do mantenedor: direcionar a evolução futura do código próprio para Rust, com foco em mínimo consumo de recursos independentemente do hardware, melhor desempenho verificável, segurança e qualidade. Este registro é planejamento; não autoriza iniciar uma reescrita agora, interromper tarefas vigentes ou antecipar a migração em detrimento das prioridades Nimbo (21/12) e Fudmix (correção a partir de 22/12, lançamento pretendido 26/12). Nenhum prazo de migração foi definido.
+
+Rust será a linguagem prioritária do núcleo, backend, serviços, processamento e aplicações nativas quando a migração for iniciada. HTML/CSS, SQL, APIs de plataforma, linguagens de integração indispensáveis e dependências não Rust justificadas permanecem permitidos; não sacrificar compatibilidade, acessibilidade, segurança ou funcionalidade por pureza de linguagem. Antes de cada substituição: inventariar código e dependências, definir contratos e testes de equivalência, medir baseline reproduzível, migrar em incrementos reversíveis, verificar regressões e custos, documentar exceções e rollback. Medir RAM, CPU, latência, I/O, energia e tamanho dos artefatos conforme relevância, sem prometer ganhos não medidos. Preservar dados, autenticação, licenças, regras de negócio, histórico, integrações, fluxo de branches e políticas de publicação já aprovadas. Sem deploy, novas dependências ou alteração de infraestrutura por efeito deste registro.
+
+### Aplicação à Íris / Jarvis Core
+Migrar progressivamente runtime Python, orquestração, filas, persistência, serviços e componentes de interface próprios para Rust nativo. Preservar contratos e fluxos cognitivos, autenticação, autorização do dono, isolamento de instâncias, ferramentas e integrações. Avaliar alternativas de interface nativa e interoperabilidade de modelos; manter Python apenas onde dependências de IA ou compatibilidade o exigirem até haver alternativa comprovada. Não alterar pesos ou pressupor que mudar a linguagem acelera inferência. Medir inicialização, RAM ociosa, latência de ferramentas, concorrência e estabilidade.
